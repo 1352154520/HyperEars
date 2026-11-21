@@ -23,7 +23,7 @@ android {
         minSdk = 35
         targetSdk = 36
         versionCode = 30201
-        versionName = "3.2.1"
+        versionName = "3.2.1-samsung-card.14"
     }
 
     signingConfigs {

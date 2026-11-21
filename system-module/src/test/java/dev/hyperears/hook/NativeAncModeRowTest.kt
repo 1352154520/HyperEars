@@ -1,5 +1,7 @@
 package dev.hyperears.hook
 
+import android.view.ViewGroup
+import android.widget.LinearLayout
 import dev.hyperears.integration.NoiseMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +12,14 @@ class NativeAncModeRowTest {
     private val selectCard = "com.miui.circulate.world.headset.ui.HeadsetSelectCardView"
     private val selectItem = "com.miui.circulate.world.headset.ui.HeadsetSelectItemView"
     private val originalItem = "com.miui.circulate.world.headset.ui.HeadsetControlAncItemView"
+
+    @Test
+    fun separateToggleRowRequiresVerticalWrapContentHost() {
+        assertTrue(canHostSeparateAncRow(LinearLayout.VERTICAL, ViewGroup.LayoutParams.WRAP_CONTENT))
+        assertFalse(canHostSeparateAncRow(LinearLayout.HORIZONTAL, ViewGroup.LayoutParams.WRAP_CONTENT))
+        assertFalse(canHostSeparateAncRow(LinearLayout.VERTICAL, ViewGroup.LayoutParams.MATCH_PARENT))
+        assertFalse(canHostSeparateAncRow(LinearLayout.VERTICAL, 240))
+    }
 
     @Test
     fun originalAndSelectContractsAcceptTheirOwnNativeItems() {

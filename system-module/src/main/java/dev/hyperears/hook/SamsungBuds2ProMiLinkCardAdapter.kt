@@ -5,11 +5,12 @@ import dev.hyperears.integration.SamsungBudsSettingsFeatureState
 import dev.hyperears.integration.SamsungControlRequest
 import dev.hyperears.integration.SamsungMiLinkPresentationIds
 
-/** Keeps MiLink's native ANC/off/ambient row and adds two protocol-backed Buds2 Pro options. */
+/** Keeps MiLink's native modes and gives touch control its own row where the host can fit it. */
 internal object SamsungBuds2ProMiLinkCardAdapter : NativeAncToggleMiLinkCardAdapter(
     presentationId = SamsungMiLinkPresentationIds.BUDS2_PRO,
     modelLabel = "Samsung Galaxy Buds",
-    toggles = listOf(SamsungTouchLockToggleSpec, SamsungVoiceDetectToggleSpec),
+    toggles = listOf(SamsungTouchLockToggleSpec),
+    allowSeparateRowFallback = true,
 )
 
 internal object SamsungTouchLockToggleSpec : MiLinkToggleDetailsSpec {
@@ -21,9 +22,10 @@ internal object SamsungTouchLockToggleSpec : MiLinkToggleDetailsSpec {
 
     override fun openDetails(
         anchor: android.view.View,
+        card: android.view.View,
         address: String,
         environment: MiLinkCardEnvironment,
-    ): MiLinkToggleDetails = SamsungTouchControlDetails.open(anchor, address, environment)
+    ): MiLinkToggleDetails = SamsungTouchControlDetails.open(anchor, card, address, environment)
 }
 
 internal object SamsungVoiceDetectToggleSpec : MiLinkToggleSpec {

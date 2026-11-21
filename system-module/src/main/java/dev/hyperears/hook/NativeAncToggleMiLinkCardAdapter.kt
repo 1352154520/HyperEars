@@ -2,6 +2,7 @@ package dev.hyperears.hook
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -16,6 +17,7 @@ import androidx.core.view.isVisible
 import dev.hyperears.integration.EarbudState
 import dev.hyperears.integration.ControlRequest
 import dev.hyperears.integration.MiLinkCardPresentationId
+import dev.hyperears.integration.NoiseMode
 import java.lang.ref.WeakReference
 
 internal data class MiLinkToggleState(
@@ -34,6 +36,7 @@ internal interface MiLinkToggleSpec {
 internal interface MiLinkToggleDetailsSpec : MiLinkToggleSpec {
     fun openDetails(
         anchor: View,
+        card: View,
         address: String,
         environment: MiLinkCardEnvironment,
     ): MiLinkToggleDetails
@@ -49,6 +52,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
     final override val presentationId: MiLinkCardPresentationId,
     private val modelLabel: String,
     private val toggles: List<MiLinkToggleSpec>,
+    private val allowSeparateRowFallback: Boolean = false,
 ) : MiLinkCardAdapter {
 
     override fun bind(
@@ -59,10 +63,54 @@ internal open class NativeAncToggleMiLinkCardAdapter(
         resolveTitleAncCard(root)?.let { host ->
             return bindTitleAccessory(root, host, address, environment)
         }
+        if (allowSeparateRowFallback) {
+            bindSeparateAccessory(root, address, environment)?.let { return it }
+        }
         resolveEmbeddedAncCard(root)?.let { host ->
             return bindEmbeddedAccessory(root, host, address, environment)
         }
         return null
+    }
+
+    private fun bindSeparateAccessory(
+        root: View,
+        address: String,
+        environment: MiLinkCardEnvironment,
+    ): MiLinkCardBinding? {
+        val row = NativeAncModeRow.resolve(root) ?: return null
+        val parent = row.container.parent as? LinearLayout ?: return null
+        val parentHeight = parent.layoutParams?.height ?: return null
+        if (!canHostSeparateAncRow(parent.orientation, parentHeight)) return null
+        val index = parent.indexOfChild(row.container).takeIf { it >= 0 } ?: return null
+        val style = root.findMiLinkView(row.layout.titleId) as? TextView
+            ?: row.item(NoiseMode.ANC).findMiLinkView(row.layout.itemTextId) as? TextView
+            ?: return null
+
+        val accessory = LinearLayout(root.context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            val horizontalPadding = context.dp(EMBEDDED_HEADER_HORIZONTAL_PADDING_DP)
+            setPaddingRelative(horizontalPadding, 0, horizontalPadding, 0)
+            background = GradientDrawable().apply {
+                setColor((style.currentTextColor and 0x00FFFFFF) or 0x14000000)
+                cornerRadius = context.dp(SEPARATE_ROW_CORNER_DP).toFloat()
+            }
+            visibility = View.GONE
+        }
+        val controller = createControls(root, accessory, style, address, environment, fillWidth = true)
+        val params = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            root.context.dp(EMBEDDED_HEADER_HEIGHT_DP),
+        ).apply {
+            topMargin = root.context.dp(SEPARATE_ROW_GAP_DP)
+        }
+        // Keep the native caption, row, IDs, and layout parameters exactly where they are.
+        parent.addView(accessory, index + 1, params)
+        return SeparateBinding(parent, row.container, accessory, controller).also {
+            controller.bind()
+            ModuleLog.debug("MiLinkUi", "bound $modelLabel separate row layout=${row.layout.logName}")
+        }
     }
 
     private fun bindTitleAccessory(
@@ -77,7 +125,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
         val index = parent.indexOfChild(title).takeIf { it >= 0 } ?: return null
         val originalParams = title.layoutParams
         val originalWidth = originalParams.width
-        val originalTitleVisibility = title.visibility
+        val replacesTitle = toggles.size > 1
 
         parent.removeViewAt(index)
         val wrapper = FrameLayout(root.context).apply {
@@ -89,20 +137,47 @@ internal open class NativeAncToggleMiLinkCardAdapter(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT,
         )
-        wrapper.addView(title)
-        // Multiple options occupy the existing title row rather than overlapping its caption.
-        if (toggles.size > 1) title.visibility = View.INVISIBLE
+        val captionParent = if (replacesTitle) {
+            // Keep the native title discoverable by resource ID. Host rebinds can make the
+            // title visible again, so suppress its layer rather than mutating the title.
+            FrameLayout(root.context).apply {
+                visibility = View.INVISIBLE
+                wrapper.addView(this, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ))
+            }
+        } else {
+            wrapper
+        }
+        val detailsRow = if (toggles.singleOrNull() is MiLinkToggleDetailsSpec) {
+            LinearLayout(root.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                wrapper.addView(this, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+                ))
+                addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+        } else {
+            captionParent.addView(title)
+            null
+        }
 
         val accessory = LinearLayout(root.context).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
-        val controller = createControls(accessory, title, address, environment, fillWidth = toggles.size > 1)
-        wrapper.addView(
+        val controller = createControls(root, accessory, title, address, environment, fillWidth = replacesTitle)
+        if (detailsRow != null) {
+            detailsRow.addView(accessory, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT,
+            ))
+        } else wrapper.addView(
             accessory,
             FrameLayout.LayoutParams(
-                if (toggles.size > 1) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
+                if (replacesTitle) ViewGroup.LayoutParams.MATCH_PARENT else ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.END or Gravity.CENTER_VERTICAL,
             ),
@@ -114,8 +189,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
             originalIndex = index,
             originalLayoutParams = originalParams,
             originalWidth = originalWidth,
-            originalTitleVisibility = originalTitleVisibility,
-            replacesTitle = toggles.size > 1,
+            replacesTitle = replacesTitle,
             wrapper = wrapper,
             title = title,
             ancCard = ancCard,
@@ -152,7 +226,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
                 0,
             )
         }
-        val controller = createControls(accessory, host.styleSource, address, environment, fillWidth = true)
+        val controller = createControls(root, accessory, host.styleSource, address, environment, fillWidth = true)
 
         val wrapper = LinearLayout(root.context).apply {
             orientation = LinearLayout.VERTICAL
@@ -193,12 +267,38 @@ internal open class NativeAncToggleMiLinkCardAdapter(
         }
     }
 
+    private class SeparateBinding(
+        parent: LinearLayout,
+        nativeRow: View,
+        accessory: View,
+        private val controller: ToggleController,
+    ) : MiLinkCardBinding {
+        private val parent = WeakReference(parent)
+        private val nativeRow = WeakReference(nativeRow)
+        private val accessory = WeakReference(accessory)
+
+        override fun render(state: EarbudState) {
+            val parent = parent.get() ?: return
+            val nativeRow = nativeRow.get() ?: return
+            val accessory = accessory.get() ?: return
+            if (accessory.parent !== parent) return
+            val available = controller.render(state)
+            accessory.isVisible = nativeRow.parent === parent && nativeRow.isVisible && available
+        }
+
+        override fun unbind() {
+            controller.unbind()
+            val parent = parent.get() ?: return
+            val accessory = accessory.get() ?: return
+            if (accessory.parent === parent) parent.removeView(accessory)
+        }
+    }
+
     private class TitleBinding(
         parent: ViewGroup,
         private val originalIndex: Int,
         private val originalLayoutParams: ViewGroup.LayoutParams,
         private val originalWidth: Int,
-        private val originalTitleVisibility: Int,
         private val replacesTitle: Boolean,
         wrapper: View,
         title: View,
@@ -235,7 +335,6 @@ internal open class NativeAncToggleMiLinkCardAdapter(
             parent.removeView(wrapper)
             originalLayoutParams.width = originalWidth
             title.layoutParams = originalLayoutParams
-            title.visibility = originalTitleVisibility
             parent.addView(title, originalIndex.coerceAtMost(parent.childCount))
         }
     }
@@ -280,6 +379,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
     }
 
     private fun createControls(
+        card: View,
         accessory: LinearLayout,
         style: TextView,
         address: String,
@@ -307,16 +407,18 @@ internal open class NativeAncToggleMiLinkCardAdapter(
                 }
                 setPadding(0, 0, context.dp(LABEL_END_PADDING_DP), 0)
             }
-            val toggle = createHostToggle(accessory.context, environment.hostClassLoader).apply {
-                contentDescription = spec.label
-                isSaveEnabled = false
-            }
             group.addView(label, LinearLayout.LayoutParams(
                 if (fillWidth) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 if (fillWidth) 1f else 0f,
             ))
-            group.addView(toggle)
+            val toggle = if (spec is MiLinkToggleDetailsSpec) null else {
+                createHostToggle(accessory.context, environment.hostClassLoader).apply {
+                    contentDescription = spec.label
+                    isSaveEnabled = false
+                    group.addView(this)
+                }
+            }
             accessory.addView(group, LinearLayout.LayoutParams(
                 if (fillWidth) 0 else ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -324,7 +426,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
             ))
             ToggleEntry(spec, WeakReference(group), WeakReference(label), WeakReference(toggle))
         }
-        return ToggleController(entries, address, environment)
+        return ToggleController(entries, WeakReference(card), address, environment)
     }
 
     private data class ToggleEntry(
@@ -337,6 +439,7 @@ internal open class NativeAncToggleMiLinkCardAdapter(
 
     private class ToggleController(
         private val entries: List<ToggleEntry>,
+        private val card: WeakReference<View>,
         private val address: String,
         private val environment: MiLinkCardEnvironment,
     ) {
@@ -349,8 +452,9 @@ internal open class NativeAncToggleMiLinkCardAdapter(
                 }
                 (entry.spec as? MiLinkToggleDetailsSpec)?.let { detailsSpec ->
                     entry.label.get()?.setOnClickListener { anchor ->
+                        val hostCard = card.get() ?: return@setOnClickListener
                         entry.details?.dismiss()
-                        entry.details = detailsSpec.openDetails(anchor, address, environment).also {
+                        entry.details = detailsSpec.openDetails(anchor, hostCard, address, environment).also {
                             it.render(environment.stateProvider(address))
                         }
                     }
@@ -358,21 +462,25 @@ internal open class NativeAncToggleMiLinkCardAdapter(
             }
         }
 
-        fun render(state: EarbudState) {
+        fun render(state: EarbudState): Boolean {
+            var available = false
             rendering = true
             try {
                 entries.forEach { entry ->
                     entry.details?.render(state)
-                    val toggle = entry.toggle.get() ?: return@forEach
                     val value = entry.spec.render(state)
+                    available = available || value.available
                     entry.group.get()?.visibility = if (value.available) View.VISIBLE else View.GONE
                     entry.group.get()?.alpha = if (value.enabled) ENABLED_ALPHA else DISABLED_ALPHA
-                    toggle.isChecked = value.checked
-                    toggle.isEnabled = value.available && value.enabled
+                    entry.toggle.get()?.apply {
+                        isChecked = value.checked
+                        isEnabled = value.available && value.enabled
+                    }
                 }
             } finally {
                 rendering = false
             }
+            return available
         }
 
         fun unbind() {
@@ -498,7 +606,13 @@ internal open class NativeAncToggleMiLinkCardAdapter(
         const val LABEL_END_PADDING_DP = 8
         const val EMBEDDED_HEADER_HEIGHT_DP = 48
         const val EMBEDDED_HEADER_HORIZONTAL_PADDING_DP = 20
+        const val SEPARATE_ROW_GAP_DP = 8
+        const val SEPARATE_ROW_CORNER_DP = 16
         const val ENABLED_ALPHA = 1.0f
         const val DISABLED_ALPHA = 0.45f
     }
 }
+
+/** A fixed-height or horizontal host does not promise room for an additional sibling. */
+internal fun canHostSeparateAncRow(orientation: Int, height: Int): Boolean =
+    orientation == LinearLayout.VERTICAL && height == ViewGroup.LayoutParams.WRAP_CONTENT

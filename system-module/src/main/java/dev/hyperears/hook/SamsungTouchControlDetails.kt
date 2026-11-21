@@ -1,6 +1,10 @@
 package dev.hyperears.hook
 
 import android.content.Context
+import android.graphics.Rect
+import androidx.core.graphics.drawable.toDrawable
+import android.view.ViewTreeObserver
+import android.widget.PopupWindow
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
@@ -10,11 +14,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.CompoundButton
 import android.widget.LinearLayout
-import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
-import androidx.core.graphics.drawable.toDrawable
 import dev.hyperears.integration.EarbudState
 import dev.hyperears.integration.SamsungBudsSettingsFeatureState
 import dev.hyperears.integration.SamsungControlRequest
@@ -27,12 +29,25 @@ import java.lang.ref.WeakReference
 /** Protocol-backed second-level touch-control panel for Galaxy Buds2 Pro. */
 internal class SamsungTouchControlDetails private constructor(
     anchor: View,
+    private val card: View,
     private val address: String,
     private val environment: MiLinkCardEnvironment,
 ) : MiLinkToggleDetails {
     private val context = anchor.context
     private var closed = false
     private val popup = PopupWindow(context)
+    private val nativeAlpha = mutableMapOf<View, Float>()
+    private val viewport = generateSequence(anchor.parent as? View) { it.parent as? View }
+        .firstOrNull { it is ScrollView || it is androidx.core.widget.NestedScrollView } ?: card
+    private val bounds = Rect()
+    private val position = IntArray(2)
+    private val lastBounds = Rect()
+    private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+        if (popup.isShowing && updateBounds()) {
+            popup.update(bounds.left, bounds.top, bounds.width(), bounds.height())
+        }
+    }
+    private val nativeLabelColor = (anchor as? TextView)?.currentTextColor ?: Color.WHITE
     private lateinit var pageTitle: TextView
     private lateinit var backButton: TextView
     private lateinit var pageScroll: ScrollView
@@ -45,6 +60,7 @@ internal class SamsungTouchControlDetails private constructor(
     private lateinit var leftActionRow: ActionRow
     private lateinit var rightActionRow: ActionRow
     private lateinit var volumeTouchRow: ToggleRow
+    private lateinit var voiceDetectRow: ToggleRow
     private var rendering = false
     private var lastState: SamsungBudsSettingsFeatureState? = null
     private val gestureSections = mutableListOf<View>()
@@ -54,18 +70,13 @@ internal class SamsungTouchControlDetails private constructor(
     init {
         popup.apply {
             contentView = buildContent()
-            width = (context.resources.displayMetrics.widthPixels * 0.92f).toInt()
-            height = (context.resources.displayMetrics.heightPixels * 0.82f).toInt()
             isFocusable = true
             isOutsideTouchable = true
-            elevation = context.dp(18).toFloat()
+            setIsLaidOutInScreen(true)
+            inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+            elevation = 0f
             setBackgroundDrawable(Color.TRANSPARENT.toDrawable())
-            setOnDismissListener {
-                closed = true
-                unsubscribeState?.invoke()
-                unsubscribeState = null
-
-            }
+            setOnDismissListener { releaseContent() }
         }
         unsubscribeState = environment.observeState(address) { state -> render(state) }
         anchor.post {
@@ -74,7 +85,26 @@ internal class SamsungTouchControlDetails private constructor(
                 check(anchor.isAttachedToWindow && anchor.windowToken != null) {
                     "MiLink anchor has no window token"
                 }
-                popup.showAtLocation(anchor.rootView, Gravity.CENTER, 0, 0)
+                check(updateBounds()) { "MiLink card has no visible bounds" }
+                popup.width = bounds.width()
+                popup.height = bounds.height()
+                // getLocationOnScreen returns a physical left edge in both layout directions.
+                @android.annotation.SuppressLint("RtlHardcoded")
+                val screenOrigin = Gravity.TOP or Gravity.LEFT
+                popup.showAtLocation(anchor, screenOrigin, bounds.left, bounds.top)
+                // Keep single-child containers attached so their glass and rounded frame
+                // continue to be rendered by MiLink. Only suppress the stock content.
+                var content = card as ViewGroup
+                while (content.childCount == 1) {
+                    content = content.getChildAt(0) as? ViewGroup ?: break
+                }
+                for (index in 0 until content.childCount) {
+                    val child = content.getChildAt(index)
+                    nativeAlpha[child] = child.alpha
+                    child.alpha = 0f
+                }
+                card.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+                popup.contentView.requestFocus()
             }.onFailure {
                 dismiss()
                 ModuleLog.warn("MiLinkUi", "unable to open Samsung touch controls", it)
@@ -112,6 +142,9 @@ internal class SamsungTouchControlDetails private constructor(
             volumeTouchRow.render(feature.outsideDoubleTapEnabled, touchEnabled && state.sessionActive && state.connected)
             volumeTouchRow.container.get()?.visibility = if (feature.outsideDoubleTapSupported) View.VISIBLE else View.GONE
             volumeSection?.visibility = if (feature.outsideDoubleTapSupported) View.VISIBLE else View.GONE
+            val voiceDetect = SamsungVoiceDetectToggleSpec.render(state)
+            voiceDetectRow.container.get()?.visibility = if (voiceDetect.available) View.VISIBLE else View.GONE
+            voiceDetectRow.render(voiceDetect.checked, voiceDetect.enabled)
             if (feature != previousFeature || controlsAvailable != previouslyAvailable) {
                 if (page == 3) showHoldPage()
                 if (page == 4) showCyclePage()
@@ -121,25 +154,41 @@ internal class SamsungTouchControlDetails private constructor(
         }
     }
 
-    override fun dismiss() {
+    private fun updateBounds(): Boolean {
+        if (!viewport.getLocalVisibleRect(bounds)) {
+            dismiss()
+            return false
+        }
+        viewport.getLocationOnScreen(position)
+        bounds.offset(position[0], position[1])
+        if (bounds == lastBounds) return false
+        lastBounds.set(bounds)
+        return true
+    }
+
+    private fun releaseContent() {
+        if (closed) return
         closed = true
+        if (card.viewTreeObserver.isAlive) card.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+        nativeAlpha.forEach { (view, alpha) -> view.alpha = alpha }
+        nativeAlpha.clear()
         unsubscribeState?.invoke()
         unsubscribeState = null
+    }
 
+    override fun dismiss() {
+        releaseContent()
         if (popup.isShowing) popup.dismiss()
     }
 
+    private fun nativeColor(alpha: Int): Int = (nativeLabelColor and 0x00FFFFFF) or (alpha shl 24)
+
     private fun buildContent(): View {
-        val primary = context.themeColor(android.R.attr.textColorPrimary, Color.rgb(32, 32, 32))
-        val secondary = context.themeColor(android.R.attr.textColorSecondary, Color.rgb(110, 110, 110))
-        val surface = context.themeColor(android.R.attr.colorBackground, Color.rgb(248, 248, 250))
+        val primary = nativeColor(255)
+        val secondary = nativeColor(245)
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(context.dp(22), context.dp(14), context.dp(22), context.dp(24))
-            background = GradientDrawable().apply {
-                setColor(surface)
-                cornerRadius = context.dp(28).toFloat()
-            }
         }
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -161,9 +210,10 @@ internal class SamsungTouchControlDetails private constructor(
         }, LinearLayout.LayoutParams(context.dp(48), context.dp(48)))
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(surface)
-                cornerRadius = context.dp(28).toFloat()
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, context.dp(28).toFloat())
+                }
             }
             clipToOutline = true
             isFocusableInTouchMode = true
@@ -203,6 +253,13 @@ internal class SamsungTouchControlDetails private constructor(
         gestureRows += addGesture(body, "拒绝来电", "长按", SamsungTouchGesture.TOUCH_AND_HOLD_CALL) {
             touchHoldCallEnabled
         }
+        voiceDetectRow = addToggle(body, SamsungVoiceDetectToggleSpec.label, null) { enabled ->
+            val current = environment.stateProvider(address)
+            render(current)
+            SamsungVoiceDetectToggleSpec.request(current, enabled)?.let {
+                environment.controlSender(address, it)
+            }
+        }
 
         mainBody = body
         pageScroll = ScrollView(context).apply {
@@ -237,13 +294,15 @@ internal class SamsungTouchControlDetails private constructor(
     private fun addToggle(
         parent: LinearLayout,
         title: String,
-        subtitle: String,
+        subtitle: String?,
         onChange: (Boolean) -> Unit,
     ): ToggleRow {
         val container = cardRow()
         val labels = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        labels.addView(text(title, 17f, context.themeColor(android.R.attr.textColorPrimary, Color.BLACK)))
-        labels.addView(text(subtitle, 13f, context.themeColor(android.R.attr.textColorSecondary, Color.GRAY)))
+        labels.addView(text(title, 17f, nativeColor(255)))
+        if (subtitle != null) {
+            labels.addView(text(subtitle, 13f, nativeColor(245)))
+        }
         val toggle = createToggle().apply {
             isSaveEnabled = false
             setOnCheckedChangeListener { _, checked -> if (!rendering) onChange(checked) }
@@ -259,8 +318,8 @@ internal class SamsungTouchControlDetails private constructor(
         title: String,
     ): ActionRow {
         val container = cardRow()
-        val titleView = text(title, 16f, context.themeColor(android.R.attr.textColorPrimary, Color.BLACK))
-        val valueView = text("切换噪声控制  ›", 14f, context.themeColor(android.R.attr.colorAccent, Color.rgb(48, 126, 246))).apply {
+        val titleView = text(title, 16f, nativeColor(255))
+        val valueView = text("切换噪声控制  ›", 14f, nativeColor(255)).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
         container.addView(titleView, LinearLayout.LayoutParams(0, context.dp(48), 1f))
@@ -300,7 +359,7 @@ internal class SamsungTouchControlDetails private constructor(
     private fun showHoldPage() {
         val feature = lastState ?: return
         val body = pageBody()
-        val secondary = context.themeColor(android.R.attr.textColorSecondary, Color.GRAY)
+        val secondary = nativeColor(245)
         listOf(true, false).forEach { left ->
             addSection(body, if (left) "左侧" else "右侧", secondary)
             val current = if (left) feature.displayedLeftAction else feature.displayedRightAction
@@ -335,7 +394,7 @@ internal class SamsungTouchControlDetails private constructor(
         val body = pageBody()
         val selected = if (cycleLeft) feature.displayedLeftCycle else feature.displayedRightCycle
         addSection(body, if (cycleLeft) "左侧 · 切换噪声控制" else "右侧 · 切换噪声控制",
-            context.themeColor(android.R.attr.textColorSecondary, Color.GRAY))
+            nativeColor(245))
         SamsungNoiseCycle.entries.forEach { cycle ->
             addChoice(body, cycleLabel(cycle), "", selected == cycle, controlsAvailable) {
                 if (controlsAvailable) sendCycle(cycle)
@@ -362,12 +421,12 @@ internal class SamsungTouchControlDetails private constructor(
     ) {
         val row = cardRow()
         val labels = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        labels.addView(text(title, 18f, context.themeColor(android.R.attr.textColorPrimary, Color.BLACK)))
+        labels.addView(text(title, 18f, nativeColor(255)))
         if (subtitle.isNotEmpty()) labels.addView(text(subtitle, 13f,
-            context.themeColor(android.R.attr.colorAccent, Color.BLUE)))
+            nativeColor(255)))
         row.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         row.addView(text(if (selected) "✓" else "", 22f,
-            context.themeColor(android.R.attr.colorAccent, Color.BLUE)),
+            nativeColor(255)),
             LinearLayout.LayoutParams(context.dp(32), context.dp(48)))
         row.isEnabled = enabled
         row.alpha = if (enabled) 1f else 0.45f
@@ -432,7 +491,10 @@ internal class SamsungTouchControlDetails private constructor(
         gravity = Gravity.CENTER_VERTICAL
         setPadding(context.dp(16), context.dp(9), context.dp(12), context.dp(9))
         background = GradientDrawable().apply {
-            setColor(context.themeColor(android.R.attr.colorBackgroundFloating, Color.WHITE))
+            setColor(when {
+                Color.luminance(nativeColor(255)) <= 0.5f -> 0x70FFFFFF
+                else -> 0x33000000
+            })
             cornerRadius = context.dp(18).toFloat()
         }
     }
@@ -502,24 +564,12 @@ internal class SamsungTouchControlDetails private constructor(
     companion object {
         fun open(
             anchor: View,
+            card: View,
             address: String,
             environment: MiLinkCardEnvironment,
-        ): MiLinkToggleDetails = SamsungTouchControlDetails(anchor, address, environment)
+        ): MiLinkToggleDetails = SamsungTouchControlDetails(anchor, card, address, environment)
     }
 }
 
 private fun Context.dp(value: Int): Int =
     (value * resources.displayMetrics.density).toInt()
-
-private fun Context.themeColor(attribute: Int, fallback: Int): Int {
-    val dark = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
-        android.content.res.Configuration.UI_MODE_NIGHT_YES
-    return when (attribute) {
-        android.R.attr.colorBackground -> if (dark) 0xFF101010.toInt() else 0xFFF5F5F5.toInt()
-        android.R.attr.colorBackgroundFloating -> if (dark) 0xFF242424.toInt() else Color.WHITE
-        android.R.attr.textColorPrimary -> if (dark) 0xFFF2F2F2.toInt() else 0xFF191919.toInt()
-        android.R.attr.textColorSecondary -> if (dark) 0xFFA0A0A0.toInt() else 0xFF808080.toInt()
-        android.R.attr.colorAccent -> 0xFF3482FF.toInt()
-        else -> fallback
-    }
-}
