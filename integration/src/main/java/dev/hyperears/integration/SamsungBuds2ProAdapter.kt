@@ -336,7 +336,18 @@ internal class SamsungBuds2ProProtocolSession(
     private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : ProtocolSession {
     private val decoder = SamsungBudsCodec.Decoder()
+    private fun trace(message: String) {
+        // Android logging is unavailable in local JVM tests.
+        runCatching { android.util.Log.i("HEBudsTrace", message) }
+    }
+
+    private var lastCasePercent: Int? = null
+    private var caseZeroSince: Long? = null
     private var worn = 0
+    private var confirmedNoise: SamsungBudsCodec.NoiseMode? = null
+    private var dualSync: SamsungBudsCodec.NoiseMode? = null
+    private var pendingNoise: SamsungBudsCodec.NoiseMode? = null
+    private var noiseDeadline = 0L
     private var singleEarEnabled = false
     val canAdjustNoise: Boolean
         get() = model == SamsungBudsCodec.Model.UNKNOWN || worn == 2 || (worn == 1 && singleEarEnabled)
@@ -362,7 +373,16 @@ internal class SamsungBuds2ProProtocolSession(
         // expire old targets. Never replay those targets in a later command.
         expirePending()
         if (request is StandardControlRequest.SetNoiseMode && !canAdjustNoise) return emptyList()
-        return encodeCurrent(request)
+        val commands = encodeCurrent(request)
+        if (model == SamsungBudsCodec.Model.BUDS2_PRO && request is StandardControlRequest.SetNoiseMode &&
+            commands.isNotEmpty()
+        ) {
+            pendingNoise = request.mode.toSamsungMode()
+            noiseDeadline = elapsedMs() + NOISE_CONFIRMATION_WINDOW_MS
+            confirmedNoise = null
+            dualSync = null
+        }
+        return commands
     }
 
     private fun encodeCurrent(request: ControlRequest): List<ByteArray> = when (request) {
@@ -477,20 +497,43 @@ internal class SamsungBuds2ProProtocolSession(
     override fun offer(bytes: ByteArray): List<ProtocolEvent> = buildList {
         decoder.offer(bytes).forEach { raw ->
             val frame = SamsungBudsCodec.parseFrame(raw) ?: return@forEach
+            // 诊断包只记录噪声模式和佩戴字段，不打印整帧。
+            val position = when (frame.id) {
+                0x60 -> 5
+                0x61 -> 6
+                0x77 -> 1
+                else -> null
+            }
+            if (position != null) {
+                val placement = frame.payload.getOrNull(position)?.toInt()?.and(255)?.toString(16)
+                val value = SamsungBudsCodec.parseNoiseMode(frame, model)
+                trace("rx=${frame.id.toString(16)} placement=$placement mode=$value")
+            }
             // Expiry never converts a desired value into a confirmed device report.
             val expired = expirePending()
             var settingsPublished = false
             var accepted = false
             SamsungBudsCodec.parseBattery(frame, model)?.let { battery ->
-                worn = SamsungBudsCodec.wornCount(frame, battery) ?: 0
+                val nextWorn = SamsungBudsCodec.wornCount(frame, battery) ?: 0
+                // Never replay an older mode while a manual command awaits confirmation.
+                if (model == SamsungBudsCodec.Model.BUDS2_PRO && worn == 1 && nextWorn == 2 &&
+                    singleEarEnabled && pendingNoise == null
+                ) {
+                    dualSync = confirmedNoise
+                }
+                if (nextWorn != 2) dualSync = null
+                if (nextWorn == 0) confirmedNoise = null
+                worn = nextWorn
                 if (frame.id == SamsungBudsCodec.EXTENDED_STATUS_UPDATED) {
                     singleEarEnabled = SamsungBudsCodec.singleEarNoiseEnabled(frame, model)
                 }
                 accepted = true
                 add(ProtocolEvent.CapabilitiesIdentified(battery = true))
-                add(ProtocolEvent.FeatureStateChanged(BatteryFeatureState(battery.toDomain())))
+                add(batteryEvent(battery))
             }
             SamsungBudsCodec.parseNoiseMode(frame, model)?.let { mode ->
+                if (frame.id == SamsungBudsCodec.NOISE_CONTROLS_UPDATE || mode != dualSync) dualSync = null
+                observeNoise(mode)
                 accepted = true
                 add(ProtocolEvent.CapabilitiesIdentified(false, noiseModes))
                 add(ProtocolEvent.FeatureStateChanged(NoiseModeFeatureState(mode.toDomain())))
@@ -506,7 +549,11 @@ internal class SamsungBuds2ProProtocolSession(
                 when (ack.commandId) {
                     noiseCommandId -> ack.parameters.firstOrNull()
                         ?.toInt()?.and(0xFF)?.toSamsungNoiseMode()?.let { mode ->
+                            trace("ack=$mode")
                             if (mode.toDomain() !in noiseModes) return@let
+                            observeNoise(mode)
+                            // A newer acknowledged control wins in a batched read.
+                            dualSync = null
                             accepted = true
                             add(ProtocolEvent.CapabilitiesIdentified(false, noiseModes))
                             add(ProtocolEvent.FeatureStateChanged(NoiseModeFeatureState(mode.toDomain())))
@@ -538,6 +585,54 @@ internal class SamsungBuds2ProProtocolSession(
         }
     }
 
+    private fun batteryEvent(report: SamsungBudsCodec.BatteryState): ProtocolEvent.FeatureStateChanged {
+        val live = report.toDomain()
+        val feature = BatteryFeatureState(live, report.singleConnected)
+        if (model != SamsungBudsCodec.Model.BUDS2_PRO) return ProtocolEvent.FeatureStateChanged(feature)
+
+        val level = report.case
+        if (level != 0) {
+            caseZeroSince = null
+            if (level != null) lastCasePercent = level
+            return ProtocolEvent.FeatureStateChanged(feature)
+        }
+
+        // A burst of zeros during placement changes is not proof of an empty case.
+        val now = elapsedMs()
+        val since = caseZeroSince
+        if (report.singleConnected) {
+            caseZeroSince = null
+        } else if (lastCasePercent == 0 || (since != null && now - since >= CASE_ZERO_CONFIRM_MS)) {
+            if (lastCasePercent != 0) trace("caseZero=confirmed")
+            lastCasePercent = 0
+            caseZeroSince = null
+            return ProtocolEvent.FeatureStateChanged(feature)
+        } else if (since == null) {
+            caseZeroSince = now
+            trace("caseZero=held previous=$lastCasePercent")
+        }
+
+        // Neither a provisional zero nor a cached level is a fresh low-battery observation.
+        val display = live.copy(case = BatteryReading(lastCasePercent, charging = false))
+        return ProtocolEvent.FeatureStateChanged(
+            feature.copy(battery = display),
+            observedBattery = live.copy(case = BatteryReading(null, charging = false)),
+        )
+    }
+
+    private fun observeNoise(mode: SamsungBudsCodec.NoiseMode) {
+        if (pendingNoise != null && pendingNoise != mode) return
+        pendingNoise = null
+        if (worn > 0) confirmedNoise = mode
+    }
+
+    override fun drainImmediateCommands(): List<ByteArray> {
+        val mode = dualSync ?: return emptyList()
+        dualSync = null
+        trace("dualSync=$mode")
+        return listOf(SamsungBudsCodec.noiseModeCommand(mode, model))
+    }
+
     override fun followUpCommands(event: ProtocolEvent): List<ByteArray> {
         if (event !is ProtocolEvent.HandshakeAccepted || managerInfoSent) return emptyList()
         managerInfoSent = true
@@ -546,6 +641,12 @@ internal class SamsungBuds2ProProtocolSession(
 
     override fun reset() {
         decoder.reset()
+        lastCasePercent = null
+        caseZeroSince = null
+        pendingNoise = null
+        noiseDeadline = 0L
+        confirmedNoise = null
+        dualSync = null
         worn = 0
         singleEarEnabled = false
         handshakePublished = false
@@ -587,6 +688,7 @@ internal class SamsungBuds2ProProtocolSession(
 
     private fun expirePending(): Boolean {
         val now = elapsedMs()
+        if (now >= noiseDeadline) pendingNoise = null
         var changed = false
         if (pendingTouchHoldActions != null && now >= actionsDeadline) {
             pendingTouchHoldActions = null
@@ -752,6 +854,8 @@ internal class SamsungBuds2ProProtocolSession(
         SamsungBudsCodec.SET_NOISE_REDUCTION else SamsungBudsCodec.NOISE_CONTROLS
 
     private companion object {
+        const val CASE_ZERO_CONFIRM_MS = 3_000L
+        const val NOISE_CONFIRMATION_WINDOW_MS = 2_000L
         const val HOLD_CONFIRMATION_WINDOW_MS = 90_000L
         val OPTIONAL_ACK_COMMANDS = setOf(
             SamsungBudsCodec.AMBIENT_VOLUME, SamsungBudsCodec.EQUALIZER,

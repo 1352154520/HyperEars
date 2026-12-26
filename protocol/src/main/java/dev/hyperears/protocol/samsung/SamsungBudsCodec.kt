@@ -49,6 +49,7 @@ object SamsungBudsCodec {
         val leftCharging: Boolean = false,
         val rightCharging: Boolean = false,
         val caseCharging: Boolean = false,
+        val singleConnected: Boolean = false,
     )
 
     data class SettingsState(
@@ -185,13 +186,20 @@ object SamsungBudsCodec {
         return frame.payload.getOrNull(index)?.u() == 1
     }
 
+    // 单侧断开后可能继续上报 0 或上次电量。仅在另一侧位置有效时清除，保留双侧位置未知的回报。
+    private fun BatteryState.withPlacement(placement: Int): BatteryState = when (placement) {
+        in 0x01..0x04 -> copy(left = null, leftCharging = false, singleConnected = true)
+        0x10, 0x20, 0x30, 0x40 -> copy(right = null, rightCharging = false, singleConnected = true)
+        else -> this
+    }
+
     fun parseBattery(frame: Frame, model: Model = Model.BUDS2_PRO): BatteryState? = when (frame.id) {
         STATUS_UPDATED -> frame.payload.takeIf { it.size >= 7 }?.let { p ->
             val charging = if (model.legacyTouch) 0 else p.getOrNull(7)?.u() ?: 0
             BatteryState(
                 p[1].u().percent(), p[2].u().percent(), p[6].u().percent(),
                 charging and 0x10 != 0, charging and 0x04 != 0, charging and 0x01 != 0,
-            )
+            ).withPlacement(p[5].u())
         }
         EXTENDED_STATUS_UPDATED -> frame.payload.takeIf { it.size >= 8 }?.let { p ->
             val chargingIndex = when (model) {
@@ -202,6 +210,7 @@ object SamsungBudsCodec {
             val charging = p.getOrNull(chargingIndex)?.u() ?: 0
             BatteryState(p[2].u().percent(), p[3].u().percent(), p[7].u().percent(),
                 charging and 0x10 != 0, charging and 0x04 != 0, charging and 0x01 != 0)
+                .withPlacement(p[6].u())
         }
         else -> null
     }

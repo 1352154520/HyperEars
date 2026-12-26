@@ -9,6 +9,25 @@ import org.junit.Test
 
 class SamsungBudsCodecTest {
     @Test
+    fun disconnectedSideClearsWithoutHidingConnectedOrChargingBuds() {
+        fun battery(id: Int, payload: ByteArray) = requireNotNull(
+            SamsungBudsCodec.parseBattery(SamsungBudsCodec.Frame(id, payload)),
+        )
+        val leftOnly = battery(0x61, byteArrayOf(13, 4, 99, 0, 1, 0, 0x10, 47))
+        assertEquals(99, leftOnly.left)
+        assertEquals(null, leftOnly.right)
+        assertEquals(47, leftOnly.case)
+        val rightOnly = battery(0x60, byteArrayOf(1, 98, 95, 1, 0, 0x01, 47, 0x10))
+        assertEquals(null, rightOnly.left)
+        assertFalse(rightOnly.leftCharging)
+        assertEquals(95, rightOnly.right)
+        val inCase = battery(0x60, byteArrayOf(1, 0, 98, 1, 0, 0x13, 47, 4))
+        assertEquals(0, inCase.left)
+        assertEquals(98, inCase.right)
+        assertTrue(inCase.rightCharging)
+    }
+
+    @Test
     fun decodesCapturedBuds2ProExtendedStatus() {
         val raw = hex(
             "FD 31 00 61 0D 04 64 64 01 00 33 58 00 01 BF 22 00 01 46 01 46 01 00 00 " +

@@ -186,6 +186,11 @@ object DeviceSessionUiProjector {
         val state = session.state
         val adapter = state.adapter
         val battery = state.batteryForDisplay
+        state.singleBuds2ProEar?.let { ear ->
+            val label = if (battery.left.available) R.string.left_earbud else R.string.right_earbud
+            add(ear.metric(localizedText(label)))
+            return@buildList
+        }
         val cachedCase = !state.battery.case.available && state.retainedCasePercent != null
         val caseMetric = battery.case.metric(localizedText(R.string.charging_case), cached = cachedCase)
         val headphones = adapter?.formFactor == HeadsetFormFactor.HEADPHONES

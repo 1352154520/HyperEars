@@ -339,6 +339,8 @@ internal class EarbudDeviceSession(
                     written = true
                     if (!owns(activeChannel) || selected !== adapter) throw CancellationException("control superseded")
                     mode?.let { eventHistory.record(SessionEventKind.MODE_SENT, it.name) }
+                    if (mode != null && adapter is dev.hyperears.integration.SamsungBuds2ProAdapter)
+                        android.util.Log.i("HEBudsTrace", "sent=$mode")
                     ModuleLog.debug(COMPONENT) {
                         "${request.description()} dispatched frames=${result.commands.size} " +
                             "queueMs=${writeStartedAt - queuedAt} " +
@@ -924,6 +926,8 @@ internal class EarbudDeviceSession(
     }
 
     private fun yieldToControlApp(owner: ControlAppSpec) {
+        if (adapter is dev.hyperears.integration.SamsungBuds2ProAdapter)
+            android.util.Log.i("HEBudsTrace", "yield")
         if (closed.get()) return
         externalControlApp = owner
         synchronized(connectionJobLock) {
@@ -944,6 +948,8 @@ internal class EarbudDeviceSession(
     }
 
     private fun resumeModuleControl(previousOwner: ControlAppSpec?) {
+        if (adapter is dev.hyperears.integration.SamsungBuds2ProAdapter)
+            android.util.Log.i("HEBudsTrace", "resume")
         if (closed.get() || externalControlApp == null) return
         externalControlApp = null
         updateLifecycle(
